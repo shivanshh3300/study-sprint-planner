@@ -1,0 +1,70 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedInStudent() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    // Existing private study progress sync: each account can access only its own records.
+    match /artifacts/{appId}/users/{userId}/{document=**} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+    }
+
+    // Public live Fact Wall. Reads are public; only authenticated student accounts can post.
+    match /artifacts/{appId}/public/data/daily_community_facts/{factId} {
+      function cooldownPath() {
+        return /databases/$(database)/documents/artifacts/$(appId)/public/data/fact_wall_cooldowns/$(request.auth.uid);
+      }
+
+      allow read: if true;
+
+      allow create: if signedInStudent()
+        && request.resource.data.keys().hasOnly([
+          'authorUid', 'authorName', 'text', 'postedAt', 'expiresAt', 'likes'
+        ])
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.authorName is string
+        && request.resource.data.authorName.size() > 0
+        && request.resource.data.authorName.size() <= 40
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 500
+        && request.resource.data.postedAt == request.time
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt >= request.time + duration.value(23, 'h')
+        && request.resource.data.expiresAt <= request.time + duration.value(24, 'h') + duration.value(5, 'm')
+        && request.resource.data.likes == 0
+        && existsAfter(cooldownPath())
+        && getAfter(cooldownPath()).data.lastPostedAt == request.time
+        && (
+          !exists(cooldownPath())
+          || get(cooldownPath()).data.lastPostedAt <= request.time - duration.value(24, 'h')
+        );
+
+      // Allow only a single +1 likes increment by a signed-in student.
+      // All author/content/expiry fields remain immutable.
+      allow update: if signedInStudent()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+        && resource.data.likes is int
+        && request.resource.data.likes is int
+        && request.resource.data.likes == resource.data.likes + 1;
+      allow delete: if false;
+    }
+
+    // The cooldown is keyed by Firebase Auth UID, so changing devices does not reset it.
+    match /artifacts/{appId}/public/data/fact_wall_cooldowns/{userId} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow create, update: if signedInStudent()
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(['lastPostedAt'])
+        && request.resource.data.lastPostedAt == request.time
+        && (
+          !exists(/databases/$(database)/documents/artifacts/$(appId)/public/data/fact_wall_cooldowns/$(userId))
+          || resource.data.lastPostedAt <= request.time - duration.value(24, 'h')
+        );
+      allow delete: if false;
+    }
+  }
+}
